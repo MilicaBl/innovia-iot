@@ -10,23 +10,40 @@ using MQTTnet.Protocol;
 using System.Text.Json;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// --- LOGGING ---
 // Trim noisy logs: hide EF Core SQL and HttpClient chatter
 builder.Logging.AddFilter("Microsoft.EntityFrameworkCore.Database.Command", LogLevel.Warning);
 builder.Logging.AddFilter("Microsoft.EntityFrameworkCore.Database", LogLevel.Warning);
 builder.Logging.AddFilter("System.Net.Http.HttpClient", LogLevel.Warning);
+
+// --- DATABASE ---
+// Registrerar IngestDbContext och kopplar till PostgreSQL via connection string "Db"
 builder.Services.AddDbContext<IngestDbContext>(o => o.UseNpgsql(builder.Configuration.GetConnectionString("Db")));
+
+// --- DEPENDENCY INJECTION ---
+// Lägger till IngestService som "scoped" (ny instans per HTTP-förfrågan)
 builder.Services.AddScoped<IngestService>();
+
+// Lägger till validerare för inkommande mätdata (FluentValidation)
 builder.Services.AddScoped<IValidator<MeasurementBatch>, MeasurementBatchValidator>();
+
+// --- SWAGGER ---
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
-// Registry HTTP client + config
+
+// Registrerar HttpClient som ska användas för att prata med DeviceRegistry-tjänsten
 builder.Services.AddHttpClient<DeviceRegistryClient>();
+
+// Läser in DeviceRegistry-konfigurationen
 builder.Services.AddSingleton<DeviceRegistryConfig>(sp =>
 {
     var cfg = sp.GetRequiredService<IConfiguration>().GetSection("DeviceRegistry");
     return new DeviceRegistryConfig { BaseUrl = cfg?["BaseUrl"] ?? "http://localhost:5101" };
 });
-// Realtime publisher (SignalR client)
+
+// --- REALTIME (SignalR) ---
+// Konfigurerar SignalR-klient för att kunna publicera mätdata i realtid
 builder.Services.AddSingleton(new RealtimeConfig
 {
     HubUrl = "http://localhost:5103/hub/telemetry"
@@ -39,11 +56,12 @@ builder.Services.AddSingleton<HubConnection>(sp =>
         .WithAutomaticReconnect()
         .Build();
 });
+// Registrerar en implementering av IRealtimePublisher
 builder.Services.AddSingleton<IRealtimePublisher, SignalRRealtimePublisher>();
 
 var app = builder.Build();
 
-// Start SignalR hub connection
+// --- STARTAR SIGNALR-ANSLUTNING ---
 using (var scope = app.Services.CreateScope())
 {
     var hub = scope.ServiceProvider.GetRequiredService<HubConnection>();
@@ -67,20 +85,24 @@ app.UseSwaggerUI(c =>
 // Redirect root to Swagger UI for convenience
 app.MapGet("/", () => Results.Redirect("/swagger"));
 
+// --- HTTP ENDPOINT FÖR INGEST ---
+// Tar emot mätdata via POST /ingest/http/{tenant}
 app.MapPost("/ingest/http/{tenant}", async (string tenant, MeasurementBatch payload, IValidator<MeasurementBatch> validator, IngestService ingest, ILogger<Program> log) =>
 {
+    // Validerar inkommande JSON med FluentValidation
     var result = await validator.ValidateAsync(payload);
     if (!result.IsValid)
     {
         log.LogWarning("Validation failed for ingest payload (tenant: {Tenant}, serial: {Serial}): {Errors}", tenant, payload?.DeviceId, result.Errors);
         return Results.BadRequest(result.Errors);
     }
-
+    // Bearbetar (sparar + publicerar) mätningen
     await ingest.ProcessAsync(tenant, payload);
     log.LogInformation("Ingested {Count} metrics for serial {Serial} in tenant {Tenant} at {Time}", payload.Metrics.Count, payload.DeviceId, tenant, payload.Timestamp);
     return Results.Accepted();
 });
-
+// --- DEBUG-ENDPOINT ---
+// Hämtar senaste 5 mätningar för en viss device
 app.MapGet("/ingest/debug/device/{deviceId:guid}", async (Guid deviceId, IngestDbContext db) =>
 {
     var count = await db.Measurements.Where(m => m.DeviceId == deviceId).CountAsync();
@@ -262,7 +284,7 @@ public class RealtimeConfig
 
 public interface IRealtimePublisher
 {
-    Task PublishAsync(string tenantSlug, Guid deviceId, string type, double value, DateTimeOffset time);
+    Task PublishAsync(string tenantSlug, Guid deviceId, string type, double Value, DateTimeOffset time);
 }
 
 public class SignalRRealtimePublisher : IRealtimePublisher

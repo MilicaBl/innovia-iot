@@ -22,6 +22,7 @@ using Microsoft.Extensions.Logging;
 var builder = WebApplication.CreateBuilder(args);
 
 // --- Logging ---
+
 builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
 // Trim noisy EF Core SQL logs
@@ -29,14 +30,18 @@ builder.Logging.AddFilter("Microsoft.EntityFrameworkCore.Database.Command", LogL
 builder.Logging.AddFilter("Microsoft.EntityFrameworkCore.Database", LogLevel.Warning);
 
 // --- Config (with sensible defaults for local dev) ---
+
+// Hämtar anslutningssträngar från appsettings.json, annars använder default
 var rulesConn = builder.Configuration.GetConnectionString("RulesDb")
     ?? "Host=localhost;Username=postgres;Password=password;Database=innovia_rules";
 var ingestConn = builder.Configuration.GetConnectionString("IngestDb")
     ?? "Host=localhost;Username=postgres;Password=password;Database=innovia_ingest";
+// Hämtar URL till Realtime Hub 
 var hubUrl = builder.Configuration.GetSection("Realtime")["HubUrl"]
     ?? "http://localhost:5103/hub/telemetry";
 
 // --- Services ---
+// Registrerar två EF Core-databaskontexter – en för regler, en för mätningar
 builder.Services.AddDbContext<RulesDbContext>(o => o.UseNpgsql(rulesConn));
 builder.Services.AddDbContext<IngestReadDbContext>(o => o.UseNpgsql(ingestConn));
 
@@ -44,10 +49,10 @@ builder.Services.AddDbContext<IngestReadDbContext>(o => o.UseNpgsql(ingestConn))
 builder.Services.AddSingleton<HubConnection>(_ =>
     new HubConnectionBuilder()
         .WithUrl(hubUrl)
-        .WithAutomaticReconnect()
+        .WithAutomaticReconnect()// försöker återansluta automatiskt om hubben dör
         .Build());
 
-// Background worker
+// Lägger till bakgrundstjänsten (RulesWorker) som kör kontinuerligt i bakgrunden
 builder.Services.AddHostedService<RulesWorker>();
 
 // Minimal admin/read endpoints (optional but useful for MVP)
@@ -68,7 +73,7 @@ app.MapPost("/rules", async (RuleCreateDto dto, RulesDbContext db) =>
     var row = new RuleRow
     {
         Id = Guid.NewGuid(),
-        TenantId = dto.TenantId,
+        TenantId=dto.TenantId,
         DeviceId = dto.DeviceId,
         Type = dto.Type,
         Operator = dto.Op,
@@ -105,6 +110,7 @@ app.MapGet("/alerts", async (Guid? tenantId, Guid? deviceId, string? type, DateT
     return Results.Ok(list);
 });
 
+
 app.MapGet("/", () => Results.Ok(new { service = "Rules.Engine", status = "ok" }));
 
 // Start SignalR connection on boot
@@ -121,6 +127,17 @@ using (var scope = app.Services.CreateScope())
         app.Logger.LogWarning(ex, "Failed to connect to Realtime Hub at {HubUrl}. Alerts will be stored but not pushed until reconnected.", hubUrl);
     }
 }
+app.MapDelete("/rules/{id:guid}", async (Guid id, RulesDbContext db) =>
+{
+    var rule = await db.Rules.FindAsync(id);
+    if (rule is null)
+    {
+        return Results.NotFound($"Rule with ID {id} not found");
+    }
+    db.Rules.Remove(rule);
+    await db.SaveChangesAsync();
+    return Results.NoContent();
+});
 
 app.Run();
 
@@ -171,9 +188,11 @@ public class RulesWorker : BackgroundService
 
                     if (latest is null) continue;
 
+                    // Kollar om mätvärdet bryter mot regeln (t.ex. > threshold)
                     if (Matches(r.Operator, latest.Value, r.Threshold))
                     {
                         // Cooldown: avoid spamming duplicate alerts for the same rule/device/type
+                        // Kollar cooldown (förhindrar spam av samma larm)
                         var cooldownAgo = DateTimeOffset.UtcNow.AddSeconds(-(r.CooldownSeconds ?? 300));
                         var existsRecent = await _rules.Alerts
                             .AnyAsync(a => a.RuleId == r.Id && a.DeviceId == latest.DeviceId && a.Time >= cooldownAgo, stoppingToken);
@@ -184,7 +203,7 @@ public class RulesWorker : BackgroundService
                         {
                             Id = Guid.NewGuid(),
                             RuleId = r.Id,
-                            TenantId = r.TenantId,
+                            TenantId=r.TenantId,
                             DeviceId = latest.DeviceId,
                             Type = r.Type,
                             Value = latest.Value,
@@ -211,6 +230,7 @@ public class RulesWorker : BackgroundService
                                 Severity = alert.Severity,
                                 Message = alert.Message
                             }, cancellationToken: stoppingToken);
+                            Console.WriteLine($"Sending alert");
                         }
                         catch (Exception pushEx)
                         {
@@ -228,15 +248,16 @@ public class RulesWorker : BackgroundService
         }
     }
 
+ // Hjälpmetod för att jämföra mätvärden mot regeloperatorn
     private static bool Matches(string op, double value, double threshold) => op switch
     {
-        ">"  => value >  threshold,
+        ">" => value > threshold,
         ">=" => value >= threshold,
-        "<"  => value <  threshold,
+        "<" => value < threshold,
         "<=" => value <= threshold,
         "==" => Math.Abs(value - threshold) < 1e-9,
         "!=" => Math.Abs(value - threshold) >= 1e-9,
-        _    => false // TODO: extend as needed
+        _ => false // TODO: extend as needed
     };
 }
 
